@@ -381,3 +381,8 @@ Generated copies land in agent folders (`.cursor/skills`, `.claude/skills`,
 - Write failing tests first for behavior changes.
 - Public package APIs must be explicit and minimal.
 - Packages must not reach into app internals.
+
+## Engineering rules
+
+The full agent rules live in https://github.com/singleton-sd/engineering (private); read its `AGENTS.md` first.
+The baseline rule `.cursor/rules/00-baseline.mdc` is a synced copy: edit `templates/00-baseline.mdc` there, not here.

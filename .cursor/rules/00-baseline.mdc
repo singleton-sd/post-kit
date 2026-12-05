@@ -5,12 +5,15 @@ alwaysApply: true
 
 # Singleton SD agent baseline (applies in every repo)
 
-- **Read first:** this repo's `AGENTS.md` (and nested ones) and `.cursor/rules/*.mdc`, including `review-lessons.mdc`. If they conflict with this rule, this rule wins. If they conflict with your brief, the brief wins, as long as it doesn't break a rule here.
+**Source of truth: https://github.com/singleton-sd/engineering** (private; `templates/00-baseline.mdc` and `rules/`). This file is a synced copy: do not edit it in this repo; propose changes in the engineering repo. If you cannot read that repo, stop and ask; do not guess infrastructure rules.
+
+- **Read first:** this repo's `AGENTS.md` (and nested ones; it points to the engineering repo's rule files) and `.cursor/rules/*.mdc`, including `review-lessons.mdc`. If they conflict with this rule, this rule wins. If they conflict with your brief, the brief wins, as long as it doesn't break a rule here.
 - **Never** merge a PR or GitLab MR, push to `main`/`master`, rebase, force-push (including `--force-with-lease`) or enable auto-merge (or merge-when-pipeline-succeeds). Pato merges by hand. Bring in the base branch with `git merge` only.
 - **Push budget:** one commit and one push per round, at most 3 rounds (the first push counts). Never use `[skip ci]` or any CI-skip trailer.
 - **Draft until green:** open the PR as a draft and mark it ready only when CI is green on the latest head.
 - **No verdicts:** don't approve, request changes, add or remove labels, or request reviewers. Never touch `visual-accepted`.
-- **Never post `@coderabbitai`**, `@cursor` or any other bot trigger or command comment. Wait for the automatic review of each head.
+- **Review safeguards** are the Code Reviewer bot, CI and Pato's merge. CodeRabbit is optional and is **not** a required check: never wait on it.
+- **Never post `@coderabbitai`**, `@cursor` or any other bot trigger or command comment. Wait for the automatic review of each head (if any).
 - **Review loop:** for each review thread, fix a real defect in the next round, or reply in the thread with a short reason. Then resolve it. At most 2 review rounds (they share the 3-push budget). Style nits get a reply, not a rewrite.
 - **PR body** must contain:
   - ClickUp link (private repos) or `Closes #N` (public repos, no ClickUp references);
@@ -24,6 +27,7 @@ alwaysApply: true
   - publish/release tokens live only in the step that needs them, never in install/build/test steps;
   - pin third-party actions to a commit SHA.
 - **Release/publish automation must be resumable and idempotent.** Re-running after a partial failure (tag pushed, publish failed, `main` moved on) must finish or stop safely. It must never move `latest` back or republish a different source.
+- **Exactly one deploy path per repo.** `release.yml` dispatch is the default for multi-app or tagged-release repos (plattform-kit and library publish repos such as kit-ui). Deploy on merge to `main` through the spool hook is allowed only for single-service private repos, and only when: the self-hosted runner is repo-scoped; the deploy job triggers only on push to `main` (never `pull_request` or `pull_request_target`); the job declares minimal permissions and holds no Coolify token (the token stays in the root hook, behind the VPN); deploy is by image digest; and the repo has no tag-push or second deploy trigger. Don't add a second path.
 - **No secrets** in commits, PR/MR bodies, comments, logs or test fixtures. Secrets come from the environment only (Cursor Secrets / CI variables). Their source of truth is Azure Key Vault. Never create a secret that exists only in CI or Cursor.
 - **Shared kits stay domain-free:** no product or tenant words (InkAds, LeaseMate, campaign, display, ad, …) in defaults, stories, tests or docs.
 - **Small PRs, one concern each:** stay inside the files your brief lists. Don't fold in follow-ups; name them in the PR body instead.
