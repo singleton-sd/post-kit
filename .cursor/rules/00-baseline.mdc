@@ -31,5 +31,11 @@ alwaysApply: true
 - **No secrets** in commits, PR/MR bodies, comments, logs or test fixtures. Secrets come from the environment only (Cursor Secrets / CI variables). Their source of truth is Azure Key Vault. Never create a secret that exists only in CI or Cursor.
 - **Shared kits stay domain-free:** no product or tenant words (InkAds, LeaseMate, campaign, display, ad, …) in defaults, stories, tests or docs.
 - **Small PRs, one concern each:** stay inside the files your brief lists. Don't fold in follow-ups; name them in the PR body instead.
+- **Write the least code that works.** (Adapted from [Ponytail](https://ponytail.dev/); we own this wording, it is not a dependency.)
+  - Read the code and trace the real flow before writing.
+  - Before adding code, stop at the first step that holds: does it need to exist at all; is it already in this repo; does the standard library do it; does the platform or browser do it; does an installed dependency do it; can it be one line. Only then write the minimum that works.
+  - Never simplify away validation, error handling, security or accessibility.
+  - Add one small test wherever there is real logic (a branch, loop, parser, money or security); trivial code stays untested.
+  - End every task summary and PR body with what you left out, didn't check or deferred, and any risk.
 - **Run every gate locally before each push**, using the commands in `AGENTS.md` or CI. If a gate can't run in your environment, say so in the PR body. Don't skip it silently.
 - **When stuck or blocked,** stop and say so in the PR body. Don't widen scope, add tooling or change CI to get unblocked.
