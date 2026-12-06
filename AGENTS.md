@@ -195,8 +195,8 @@ Connector where enabled) review PRs on GitHub; humans may also comment.
 5. Bot or human feedback that requires code changes: fetch the PR tip and
    all feedback, make the change, push, within the push limit. There is no
    separate ticket status to move — the PR itself is the state.
-6. Wait for CodeRabbit's automatic review of each pushed head. Never post
-   `@coderabbitai` or any bot command.
+6. Never post `@coderabbitai` or any bot command. CodeRabbit is optional:
+   never wait on its review.
 7. For each thread, fix a real defect in the next round, or reply with a
    short reason, then resolve it. At most 2 review rounds, which share the
    3-push limit.
