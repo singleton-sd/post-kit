@@ -23,24 +23,38 @@ policy: [`pr-pipelines.md`](../pr-pipelines.md). Human npm gates:
 The `chore(release): Release package versions [skip ci]` commit does **not**
 re-run the job. Loop prevention is that commit message, not the GitHub actor.
 
-The job:
+The workflow has two jobs (.github#110):
 
-1. Fails closed if `vars.RELEASE_APP_ID` or `secrets.RELEASE_APP_PRIVATE_KEY`
-   is missing. It never falls back to `GITHUB_TOKEN` for the push.
-2. Checks out `main` with the job token (`fetch-depth: 0`,
-   `persist-credentials: false`). Checkout does **not** receive the App token.
-3. Installs with **pnpm 9.15.0** (must match root `packageManager`) and **Node 24**.
-4. Upgrades the runner to **npm 11** for Trusted Publishing (OIDC).
-5. Mints an installation token for the **singleton-release** GitHub App
-   (`actions/create-github-app-token`, owner `singleton-sd`, scoped to
-   `post-kit`). Git identity reads `APP_SLUG` and `RELEASE_APP_ID` from `env:`.
-6. Runs `pnpm release:ci` (`node scripts/release-changed.mjs --ci`) with
-   `RELEASE_APP_TOKEN` only. The script authenticates `origin` for the atomic
-   push, then resets the remote. `pnpm build` / `pnpm publish` run without
-   that token. `gh release` receives it as `GH_TOKEN` on that subprocess only.
+1. **prepare** (untrusted, `contents: read` only: no `id-token`, no App token,
+   no secrets). Checks out `main` (`fetch-depth: 0`,
+   `persist-credentials: false`), installs with **pnpm 9.15.0** (must match
+   root `packageManager`) and **Node 24**, runs
+   `node scripts/release-changed.mjs --prepare <dir>` (plans, writes the bumped
+   package.json files and `CHANGELOG.md` into the tree, no commit, tag, push or
+   publish, and writes `plan.json`), builds the released packages and their
+   workspace dependencies, and `pnpm pack`s each one (`workspace:*` is
+   rewritten to the bumped versions, as `pnpm publish` did). It uploads
+   `plan.json`, the changed files and the tarballs.
+2. **publish** (runs no repo code: no install, no `node`/`pnpm`, no repo scripts
+   or hooks; `contents: read` + `id-token: write`). Upgrades the runner to
+   **npm 11.5.1**, then checks the artifact with bash, git, jq, perl and tar
+   against the prepared `main` commit: plan shape, package names and paths,
+   that each package.json changes only its version line, that `CHANGELOG.md`
+   is exactly the new section on top of the old file, the artifact file list,
+   and each tarball's name, version and workspace dependency versions. It
+   commits and tags as `singleton-release[bot]`, mints the App token with
+   `singleton-sd/.github/actions/release-app-token@v1` (key read from Azure Key
+   Vault over main-only OIDC), pushes, publishes the tarballs with
+   `npm publish --ignore-scripts`, and creates the GitHub Releases.
 
-If nothing needs a bump, the script logs `Nothing to release` (after
-reconciling tags already at HEAD) and the workflow exits successfully.
+The split keeps the App token and the npm OIDC token away from repo code. It
+does not prove the built `dist/` is clean: publish checks each tarball's
+package.json, not its code.
+
+If nothing needs a bump and no last tag sits at HEAD, prepare writes a `none`
+plan and publish is skipped. If last tags sit at HEAD, the plan is `reconcile`:
+publish packs nothing new, and only publishes missing npm versions and creates
+missing GitHub Releases.
 
 ## Which packages are released
 
@@ -65,24 +79,23 @@ and the last tag, then incremented. Bump rules:
 | `feat:` | minor |
 | `BREAKING CHANGE` footer or `type!:` / `type(scope)!:` | major |
 
-After planning bumps, CI:
+After planning bumps, CI (prepare, then publish):
 
-1. Writes the new version into each package.json. Committed versions are what
-   `pnpm publish` uses to rewrite `workspace:*`.
+1. Writes the new version into each package.json. Those versions are what
+   `pnpm pack` uses to rewrite `workspace:*`.
 2. Prepends a dated section to `CHANGELOG.md`.
 3. Commits `chore(release): Release package versions [skip ci]`.
 4. Pushes **HEAD:main** and annotated tags in **one atomic** `git push`
-   (`refs/tags/@singleton-sd/post-kit-*@x.y.z`) with the App token on the
-   origin URL for that push only, then resets origin to token-free HTTPS. If
+   (`refs/tags/@singleton-sd/post-kit-*@x.y.z`) with the App token in a
+   one-command `http.extraheader`, never stored in git config. If
    `main` has moved, the push fails closed; a later run re-plans from the new
    tip instead of tagging a stale version.
 5. Publishes changed packages to **npmjs** via **Trusted Publishing (OIDC)** —
-   job-level `permissions: id-token: write`; **no `NPM_TOKEN`**. Build and
-   publish run **without** the App token in the environment (including
-   `prepublishOnly`).
+   `permissions: id-token: write` on the publish job; **no `NPM_TOKEN`**. It
+   publishes the tarballs prepare packed, with `--ignore-scripts`, and skips
+   versions already on npmjs.
 6. Creates **GitHub Releases** per tag with `gh release create --generate-notes`
-   (`scripts/github-releases.mjs`), passing the App token only to that `gh`
-   subprocess.
+   in the format of `scripts/github-releases.mjs`, skipping existing ones.
 
 Commit and tags are pushed **before** publish so a later retry cannot bind an
 already-published version to a newer HEAD. A retry with no new bump republishes
@@ -125,7 +138,10 @@ Before relying on automated publish:
 3. After OIDC publish works: npm **Publishing access → Require 2FA and disallow
    tokens** (human setting on each package).
 4. Install the **singleton-release** GitHub App on this repository. Set
-   `RELEASE_APP_ID` (variable) and `RELEASE_APP_PRIVATE_KEY` (secret). Put that
+   `RELEASE_APP_ID` and the `AZURE_RELEASE_CLIENT_ID`, `AZURE_TENANT_ID`,
+   `AZURE_SUBSCRIPTION_ID` and `AZURE_RELEASE_KEY_VAULT_NAME` variables (the
+   App key lives in Key Vault; `RELEASE_APP_PRIVATE_KEY` is only the fallback
+   when no Azure variable is set). Put that
    App on the main ruleset **bypass list**. Do not add a PAT or GitHub Actions
    as a bypass actor.
 5. Default-branch rulesets (required PR, CodeRabbit, status checks) may stay
@@ -144,18 +160,17 @@ After a release run:
 npm publish uses **GitHub Actions OIDC → npm Trusted Publishing**. Do not add
 `NPM_TOKEN` / `NODE_AUTH_TOKEN` or Key Vault publish secrets for this path.
 
-The workflow sets `permissions: {}` at the workflow level (deny by default)
-and grants the release job:
+The workflow sets `permissions: {}` at the workflow level (deny by default).
+prepare gets `contents: read` only. publish gets:
 
 | Permission | Why |
 | --- | --- |
 | `contents: read` | Checkout metadata on `GITHUB_TOKEN` (the App token does the writes) |
-| `id-token: write` | npm Trusted Publishing (OIDC) |
+| `id-token: write` | npm Trusted Publishing (OIDC) and the Key Vault login |
 
-Push and tags use the singleton-release installation token on the git remote
-for the atomic push only. `gh release` receives that token as `GH_TOKEN`.
-Build and npm publish do not. The job fails if `RELEASE_APP_ID` or
-`RELEASE_APP_PRIVATE_KEY` is unset.
+Push and tags use the singleton-release installation token for the atomic push
+only. `gh release` receives that token as `GH_TOKEN`. The job that holds these
+tokens runs no repo code.
 
 App/runtime secrets (API keys, provider credentials) stay in Azure Key Vault
 and are unrelated to package publish. Do not document or paste credentials

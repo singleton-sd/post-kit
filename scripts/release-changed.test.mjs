@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, execSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,6 +17,7 @@ import {
   originUrlPublic,
   originUrlWithToken,
   planPackageRelease,
+  prepareRelease,
   pushReleaseCommit,
   reconcileTaggedHead,
   releaseSpecsForTagsAtHead,
@@ -539,52 +540,200 @@ test('release-changed.mjs commits CHANGELOG and pushes HEAD:main', () => {
   assert.match(src, /x-access-token:\$\{token\}/);
 });
 
-test('release.yml uses the singleton-release app, pinned SHAs, and job-level permissions', () => {
+/**
+ * One top-level job of release.yml without comment lines.
+ * @param {string} yml
+ * @param {string} name
+ */
+function workflowJob(yml, name) {
+  const lines = yml.split('\n');
+  const start = lines.indexOf(`  ${name}:`);
+  assert.notEqual(start, -1, `job ${name} not found`);
+  let end = lines.findIndex((line, i) => i > start && /^ {2}[a-z][a-z0-9-]*:\s*$/.test(line));
+  if (end === -1) end = lines.length;
+  return lines
+    .slice(start, end)
+    .filter((line) => !line.trimStart().startsWith('#'))
+    .join('\n');
+}
+
+test('release.yml splits an untrusted prepare job from a no-repo-code publish job', () => {
   const yml = readFileSync(join(ROOT, '.github/workflows/release.yml'), 'utf8');
-  assert.match(yml, /checkout -B main/);
-  assert.match(yml, /chore\(release\):/);
-  assert.doesNotMatch(yml, /secrets\.NPM_TOKEN|NPM_TOKEN:/);
-  assert.match(yml, /Release commit and tags pushed/);
-  assert.match(yml, /vars\.RELEASE_APP_ID/);
-  assert.match(yml, /secrets\.RELEASE_APP_PRIVATE_KEY/);
-  assert.match(yml, /owner:\s*singleton-sd/);
-  assert.match(yml, /repositories:\s*post-kit/);
-  assert.match(yml, /permission-contents:\s*write/);
-  assert.match(yml, /actions\/create-github-app-token@[0-9a-f]{40}/);
-  assert.match(yml, /actions\/checkout@[0-9a-f]{40}/);
-  assert.match(yml, /pnpm\/action-setup@[0-9a-f]{40}/);
-  assert.match(yml, /actions\/setup-node@[0-9a-f]{40}/);
-  assert.match(yml, /Never falling back to GITHUB_TOKEN/);
-  assert.match(yml, /persist-credentials:\s*false/);
-  assert.doesNotMatch(yml, /persist-credentials:\s*true/);
-  assert.doesNotMatch(yml, /token:\s*\$\{\{\s*steps\.app-token\.outputs\.token\s*\}\}/);
-  assert.doesNotMatch(yml, /GH_TOKEN:\s*\$\{\{\s*steps\.app-token\.outputs\.token\s*\}\}/);
-  assert.doesNotMatch(yml, /GITHUB_TOKEN:\s*\$\{\{\s*steps\.app-token\.outputs\.token\s*\}\}/);
-  assert.match(yml, /RELEASE_APP_TOKEN:\s*\$\{\{\s*steps\.app-token\.outputs\.token\s*\}\}/);
-  assert.match(yml, /APP_SLUG:\s*\$\{\{\s*steps\.app-token\.outputs\.app-slug\s*\}\}/);
-  assert.match(yml, /RELEASE_APP_ID:\s*\$\{\{\s*vars\.RELEASE_APP_ID\s*\}\}/);
-  assert.match(yml, /\$\{APP_SLUG\}\[bot\]/);
-  assert.doesNotMatch(yml, /slug="\$\{\{\s*steps\.app-token\.outputs\.app-slug\s*\}\}"/);
-  assert.doesNotMatch(yml, /app_id="\$\{\{\s*vars\.RELEASE_APP_ID\s*\}\}"/);
-  assert.doesNotMatch(yml, /x-access-token:\$\{GITHUB_TOKEN\}/);
-  assert.doesNotMatch(yml, /secrets\.GITHUB_TOKEN/);
-  const tokenStepAt = yml.indexOf('Create GitHub App token');
-  const installAt = yml.indexOf('pnpm install --frozen-lockfile');
-  const npmUpgradeAt = yml.indexOf('Upgrade npm for OIDC publish');
-  const gitIdentityAt = yml.indexOf('Configure git identity');
-  const releaseAt = yml.indexOf('Release changed packages');
-  assert.ok(tokenStepAt > installAt && tokenStepAt > npmUpgradeAt);
-  assert.ok(tokenStepAt < gitIdentityAt && gitIdentityAt < releaseAt);
-  assert.match(yml, /startsWith\(github\.event\.head_commit\.message, 'chore\(release\):'\)/);
-  assert.doesNotMatch(yml, /github\.actor/);
   const uncommented = yml
     .split('\n')
     .filter((line) => !line.trimStart().startsWith('#'))
     .join('\n');
-  const [workflowLevel, jobLevel] = uncommented.split(/jobs:\s/);
+  const [workflowLevel] = uncommented.split(/jobs:\s/);
   assert.match(workflowLevel, /permissions:\s*\{\s*\}/);
-  assert.doesNotMatch(workflowLevel, /contents:\s*write/);
-  assert.doesNotMatch(workflowLevel, /id-token:\s*write/);
-  assert.match(jobLevel, /permissions:\s*\n\s+contents:\s*read\s*\n\s+id-token:\s*write/);
-  assert.doesNotMatch(jobLevel, /^\s+contents:\s*write\s*$/m);
+  assert.match(yml, /startsWith\(github\.event\.head_commit\.message, 'chore\(release\):'\)/);
+  assert.doesNotMatch(yml, /github\.actor/);
+  assert.doesNotMatch(
+    uncommented,
+    /secrets\.NPM_TOKEN|NPM_TOKEN:|registry-url:|secrets\.GITHUB_TOKEN/,
+  );
+  for (const action of ['checkout', 'setup-node', 'upload-artifact', 'download-artifact']) {
+    assert.match(yml, new RegExp(`actions/${action}@[0-9a-f]{40}`));
+  }
+  assert.doesNotMatch(yml, /persist-credentials:\s*true/);
+
+  const prepare = workflowJob(yml, 'prepare');
+  assert.match(prepare, /permissions:\s*\n\s+contents:\s*read\s*\n\s+outputs:/);
+  assert.match(prepare, /pnpm install --frozen-lockfile/);
+  assert.match(prepare, /release-changed\.mjs --prepare/);
+  assert.match(prepare, /pnpm pack/);
+  assert.match(prepare, /persist-credentials: false/);
+  assert.doesNotMatch(prepare, /id-token|secrets\.|vars\.|release-app-token|--ci\b/);
+
+  const publish = workflowJob(yml, 'publish');
+  assert.match(publish, /permissions:\s*\n\s+contents:\s*read\s*\n\s+id-token:\s*write/);
+  assert.match(publish, /persist-credentials: false/);
+  // `pnpm add` only appears in the GitHub Release notes text.
+  assert.doesNotMatch(
+    publish.replaceAll('pnpm add', ''),
+    /\bpnpm\b|\bnpx\b|scripts\/|release-changed/,
+  );
+  assert.doesNotMatch(publish, /(^|[\s;&|(])node\s/m);
+  assert.doesNotMatch(publish, /npm (ci|run|exec)\b/);
+  assert.match(publish, /npm install -g npm@11\.5\.1/);
+  assert.match(publish, /npm publish "\$\{tgz\}" --ignore-scripts --access public/);
+  assert.match(publish, /singleton-sd\/\.github\/actions\/release-app-token@v1/);
+  assert.match(publish, /key-vault-name: \$\{\{ vars\.AZURE_RELEASE_KEY_VAULT_NAME \}\}/);
+  assert.match(publish, /repositories:\s*\$\{\{\s*github\.event\.repository\.name\s*\}\}/);
+  assert.match(publish, /chore\(release\): Release package versions \[skip ci\]/);
+  assert.match(publish, /push --atomic --no-verify origin HEAD:main/);
+  assert.match(publish, /Release commit and tags pushed\./);
+  assert.match(publish, /git tag -a "\$\{tag\}" -m "\$\{tag\}"/);
+  assert.match(publish, /--generate-notes/);
+  assert.match(publish, /--notes-start-tag/);
+  assert.match(publish, /\[\[ "\$\{head\}" == "\$\{PREPARED_SHA\}" \]\]/);
+
+  // applyCiRelease order: push, then npm publish, then GitHub Releases.
+  const pushAt = publish.indexOf('Push release commit and tags');
+  const npmAt = publish.indexOf('Publish the prepared tarballs to npm');
+  const ghAt = publish.indexOf('Create GitHub Releases');
+  const tokenAt = publish.indexOf('release-app-token@v1');
+  const verifyAt = publish.indexOf('Verify prepared release');
+  assert.ok(verifyAt < tokenAt && tokenAt < pushAt && pushAt < npmAt && npmAt < ghAt);
+});
+
+/**
+ * Temp repo-shaped root with two packages and a CHANGELOG.
+ * @returns {{ root: string, out: string, packages: { name: string, path: string, version: string }[] }}
+ */
+function prepareFixture() {
+  const root = mkdtempSync(join(tmpdir(), 'prepare-root-'));
+  const out = join(mkdtempSync(join(tmpdir(), 'prepare-out-')), 'release-files');
+  const packages = [
+    { name: '@singleton-sd/post-kit-types', version: '0.5.0' },
+    { name: '@singleton-sd/post-kit-email', version: '0.5.0' },
+  ].map((pkg) => {
+    const path = join(root, 'packages', pkg.name.replace('@singleton-sd/', ''));
+    mkdirSync(path, { recursive: true });
+    writeFileSync(join(path, 'package.json'), `${JSON.stringify(pkg, null, 2)}\n`);
+    return { ...pkg, path };
+  });
+  writeFileSync(join(root, 'CHANGELOG.md'), '# Changelog\n\n## 2026-12-01\n\n- old\n');
+  return { root, out, packages };
+}
+
+test('prepareRelease bumps, updates CHANGELOG and writes plan.json without git writes', () => {
+  const { root, out, packages } = prepareFixture();
+  try {
+    /** @type {string[][]} */
+    const gitCalls = [];
+    const plan = prepareRelease(out, {
+      root,
+      packages,
+      headSha: 'a'.repeat(40),
+      today: () => '2026-12-20',
+      run: (_file, args) => {
+        gitCalls.push(args);
+        return '';
+      },
+      git: {
+        getLastTag: (name) => `${name}@0.5.0`,
+        getCommitMessages: (_tag, paths) =>
+          paths.some((p) => p.endsWith('post-kit-email')) ? ['feat: retry budget\n'] : [],
+        tagExists: () => false,
+      },
+    });
+    assert.deepEqual(gitCalls, []);
+    assert.equal(plan.kind, 'release');
+    assert.equal(plan.date, '2026-12-20');
+    assert.deepEqual(plan.releases, [
+      {
+        name: '@singleton-sd/post-kit-email',
+        path: 'packages/post-kit-email',
+        version: '0.5.0',
+        next: '0.6.0',
+        increment: 'minor',
+        tag: '@singleton-sd/post-kit-email@0.6.0',
+        previousTag: '@singleton-sd/post-kit-email@0.5.0',
+      },
+    ]);
+    assert.deepEqual(plan.publishOrder, ['@singleton-sd/post-kit-email']);
+    assert.deepEqual(JSON.parse(readFileSync(join(out, 'plan.json'), 'utf8')), plan);
+    const bumped = readFileSync(join(out, 'packages/post-kit-email/package.json'), 'utf8');
+    assert.equal(JSON.parse(bumped).version, '0.6.0');
+    assert.equal(bumped, readFileSync(join(root, 'packages/post-kit-email/package.json'), 'utf8'));
+    assert.equal(existsSync(join(out, 'packages/post-kit-types')), false);
+    assert.equal(
+      readFileSync(join(out, 'CHANGELOG.md'), 'utf8'),
+      '# Changelog\n\n## 2026-12-20\n\n- **@singleton-sd/post-kit-email** `0.5.0` → `0.6.0` (minor)\n## 2026-12-01\n\n- old\n',
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(join(out, '..'), { recursive: true, force: true });
+  }
+});
+
+test('prepareRelease turns last tags at HEAD into a reconcile plan', () => {
+  const { root, out, packages } = prepareFixture();
+  const head = 'b'.repeat(40);
+  try {
+    const plan = prepareRelease(out, {
+      root,
+      packages,
+      headSha: head,
+      run: (_file, args) =>
+        args[1] === '@singleton-sd/post-kit-types@0.5.0^{commit}' ? head : 'c'.repeat(40),
+      git: {
+        getLastTag: (name) => `${name}@0.5.0`,
+        getCommitMessages: () => [],
+        tagExists: () => true,
+      },
+    });
+    assert.equal(plan.kind, 'reconcile');
+    assert.equal(plan.date, null);
+    assert.deepEqual(
+      plan.releases.map((r) => [r.tag, r.version, r.next, r.previousTag]),
+      [['@singleton-sd/post-kit-types@0.5.0', '0.5.0', '0.5.0', null]],
+    );
+    assert.equal(existsSync(join(out, 'CHANGELOG.md')), false);
+    assert.equal(
+      readFileSync(join(root, 'CHANGELOG.md'), 'utf8'),
+      '# Changelog\n\n## 2026-12-01\n\n- old\n',
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(join(out, '..'), { recursive: true, force: true });
+  }
+});
+
+test('prepareRelease writes a none plan when there is nothing to do', () => {
+  const { root, out, packages } = prepareFixture();
+  try {
+    const plan = prepareRelease(out, {
+      root,
+      packages,
+      headSha: 'd'.repeat(40),
+      run: () => 'e'.repeat(40),
+      git: { getLastTag: () => null, getCommitMessages: () => [], tagExists: () => false },
+    });
+    assert.equal(plan.kind, 'none');
+    assert.deepEqual(plan.releases, []);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(join(out, '..'), { recursive: true, force: true });
+  }
 });

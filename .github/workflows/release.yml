@@ -5,14 +5,24 @@
 #
 # Loop prevention is by commit message, not by actor. The singleton-release
 # App is on the main ruleset bypass list so the commit-back push is not GH013'd.
-# Never fall back to GITHUB_TOKEN for that push.
-# Checkout uses persist-credentials: false and the job token (contents: read).
-# The App token is minted after install. git uses it only for the atomic push
-# (authenticated remote, then reset). `gh release` receives it as GH_TOKEN on
-# that subprocess only. Build and npm publish never see the App token.
+# Never falling back to GITHUB_TOKEN for that push. No NPM_TOKEN / PAT.
 #
-# Auth: job-level id-token: write (npm OIDC) + contents: read. Push/tags/gh
-# use the App installation token. No NPM_TOKEN / PAT.
+# Split (.github#110, .github#118):
+# prepare: untrusted. Dependencies and repo scripts run here (install,
+#   scripts/release-changed.mjs --prepare, build, pnpm pack). contents: read
+#   only: no id-token, no App token, no secrets.
+# publish: runs no repo code (no install, no node/pnpm from the repo, no repo
+#   scripts or hooks). It checks prepare's plan.json, files and tarballs with
+#   bash, git, jq, perl and tar against the prepared main commit, commits and
+#   tags, reads the singleton-release App key from Key Vault over main-only
+#   OIDC (singleton-sd/.github actions/release-app-token), pushes atomically,
+#   publishes the tarballs with --ignore-scripts and creates the GitHub
+#   Releases. Same order as release-changed.mjs applyCiRelease: push, then
+#   npm, then GitHub Releases, each skipping what already exists. A run with
+#   no bump whose last tags sit at HEAD (kind reconcile) finishes the npm
+#   publish and GitHub Releases of a release that stopped after its push.
+# The split keeps credentials away from repo code. It does not prove the built
+# dist/ is clean: publish checks each tarball's package.json, not its code.
 name: Release
 
 on:
@@ -27,63 +37,120 @@ concurrency:
 permissions: {}
 
 jobs:
-  release:
-    if: "${{ github.event_name == 'workflow_dispatch' || !startsWith(github.event.head_commit.message, 'chore(release):') }}"
+  prepare:
+    if: "${{ github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || !startsWith(github.event.head_commit.message, 'chore(release):')) }}"
     runs-on: ubuntu-latest
-    name: Publish changed packages
+    name: Prepare release (untrusted)
     permissions:
       contents: read
-      id-token: write
+    outputs:
+      kind: ${{ steps.plan.outputs.kind }}
+      sha: ${{ steps.plan.outputs.sha }}
     steps:
-      - name: Require singleton-release app credentials
-        env:
-          RELEASE_APP_ID: ${{ vars.RELEASE_APP_ID }}
-          RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
-        run: |
-          set -euo pipefail
-          missing=0
-          if [ -z "${RELEASE_APP_ID:-}" ]; then
-            echo "::error::Missing repository variable RELEASE_APP_ID (GitHub App singleton-release)."
-            missing=1
-          fi
-          if [ -z "${RELEASE_APP_PRIVATE_KEY:-}" ]; then
-            echo "::error::Missing repository secret RELEASE_APP_PRIVATE_KEY (GitHub App singleton-release)."
-            missing=1
-          fi
-          if [ "$missing" -ne 0 ]; then
-            echo "::error::Refusing to run release: singleton-release must push to main. Never falling back to GITHUB_TOKEN."
-            exit 1
-          fi
-
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
+          ref: main
           fetch-depth: 0
           persist-credentials: false
 
       - uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
         with:
           # Must match root package.json "packageManager" (pnpm/action-setup
-          # errors if both disagree). npm ≥11 for OIDC is installed below.
+          # errors if both disagree).
           version: 9.15.0
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
           cache: pnpm
-          # Do NOT set registry-url — Trusted Publishing uses OIDC; setup-node
-          # would write ~/.npmrc with always-auth and an empty _authToken, which
-          # npm ≥11.5 rejects (see engineering/publish-npm-library).
+          # Do NOT set registry-url: it writes an auth ~/.npmrc that breaks OIDC.
 
       - name: Install
         run: pnpm install --frozen-lockfile
 
-      - name: Upgrade npm for OIDC publish
+      - name: Plan and bump (no commit, tag, push or publish)
+        id: plan
         run: |
           set -euo pipefail
-          # Pin npm@11: npm@latest may jump majors and break publish argv.
-          npm install -g npm@11
+          out="${RUNNER_TEMP}/release-files"
+          node ./scripts/release-changed.mjs --prepare "${out}"
+          kind="$(jq -r .kind "${out}/plan.json")"
+          sha="$(jq -r .sha "${out}/plan.json")"
+          [[ "${sha}" == "$(git rev-parse HEAD)" ]] || { echo "::error::plan sha is not HEAD." >&2; exit 1; }
+          echo "kind=${kind}" >> "$GITHUB_OUTPUT"
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+
+      - name: Build released packages and their workspace dependencies
+        if: steps.plan.outputs.kind != 'none'
+        run: |
+          set -euo pipefail
+          filters=()
+          while IFS= read -r name; do
+            filters+=(--filter "${name}...")
+          done < <(jq -r '.publishOrder[]' "${RUNNER_TEMP}/release-files/plan.json")
+          pnpm "${filters[@]}" run build
+
+      - name: Pack
+        if: steps.plan.outputs.kind != 'none'
+        run: |
+          set -euo pipefail
+          out="${RUNNER_TEMP}/release-files"
+          mkdir -p "${out}/tarballs"
+          # pnpm pack rewrites workspace:* to the (bumped) versions, as pnpm
+          # publish did.
+          jq -r '.releases[] | "\(.path)\t\(.name)\t\(.next)"' "${out}/plan.json" |
+            while IFS=$'\t' read -r path name next; do
+              (cd "${path}" && pnpm pack --pack-destination "${out}/tarballs")
+              expected="$(printf '%s' "${name#@}" | tr / -)-${next}.tgz"
+              [[ -f "${out}/tarballs/${expected}" ]] \
+                || { echo "::error::pnpm pack did not write ${expected}." >&2; exit 1; }
+            done
+          ls -l "${out}/tarballs"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.plan.outputs.kind != 'none'
+        with:
+          name: release-files
+          path: ${{ runner.temp }}/release-files/
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    # Runs no repo code. Holds id-token: write for npm Trusted Publishing and the
+    # Key Vault login (main-only federated credential).
+    needs: prepare
+    if: needs.prepare.outputs.kind != 'none' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    name: Publish changed packages (no repo code)
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-files
+          path: ${{ runner.temp }}/release-files
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          # No cache and no registry-url: nothing is installed from the repo.
+
+      # Trusted Publishing needs npm >= 11.5.1. Pinned exactly so a new major
+      # cannot change publish argv.
+      - name: Upgrade npm for OIDC publish
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          npm install -g npm@11.5.1
           npm --version
-          for npmrc in "$PWD/.npmrc" "$(npm config get userconfig)" "$(npm config get globalconfig)"; do
+          for npmrc in "$(npm config get userconfig)" "$(npm config get globalconfig)"; do
             if [[ -f "$npmrc" ]] && grep -qE 'always-auth|^//registry\.npmjs\.org|_authToken' "$npmrc"; then
               # Do not print file contents — they may contain credentials.
               echo "Refusing to publish with an auth .npmrc: $npmrc" >&2
@@ -91,50 +158,256 @@ jobs:
             fi
           done
 
-      - name: Create GitHub App token
+      - name: Verify prepared release
+        env:
+          KIND: ${{ needs.prepare.outputs.kind }}
+          PREPARED_SHA: ${{ needs.prepare.outputs.sha }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*" >&2; exit 1; }
+          files="${RUNNER_TEMP}/release-files"
+          plan="${files}/plan.json"
+          core='(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
+          semver="^${core}\$"
+          # Bases and earlier tags may be prereleases (semver.valid), as in
+          # release-changed.mjs. A bump (semver.inc) always gives X.Y.Z.
+          anysemver="^${core}(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?\$"
+          [[ "${KIND}" == release || "${KIND}" == reconcile ]] || fail "Unknown plan kind '${KIND}'."
+          [[ "${PREPARED_SHA}" =~ ^[0-9a-f]{40}$ ]] || fail "Prepared sha is not a commit id."
+          head="$(git rev-parse HEAD)"
+          [[ "${head}" == "${PREPARED_SHA}" ]] \
+            || fail "main is ${head}, not the prepared ${PREPARED_SHA}. If an earlier attempt of this run already pushed the release commit, start Release with workflow_dispatch to finish npm publish and GitHub Releases (reconcile). Otherwise the newer run releases it."
+          jq -e --arg kind "${KIND}" --arg sha "${PREPARED_SHA}" '
+            (keys == ["date","kind","publishOrder","releases","sha"])
+            and .kind == $kind and .sha == $sha
+            and (.releases | type == "array" and length > 0)
+            and all(.releases[]; keys == ["increment","name","next","path","previousTag","tag","version"])
+            and ((.releases | map(.name) | sort) == (.publishOrder | sort))
+            and ((.releases | map(.name) | unique | length) == (.releases | length))
+          ' "${plan}" >/dev/null || fail "plan.json does not have the expected shape."
+
+          want=(plan.json)
+          [[ "${KIND}" == release ]] && want+=(CHANGELOG.md)
+          declare -A after=()
+          while IFS=$'\t' read -r name path version next increment tag prev; do
+            [[ "${KIND}" == reconcile && "${next}" =~ ${anysemver} ]] && next_ok=1 || next_ok=0
+            [[ "${name}" =~ ^@singleton-sd/post-kit-[a-z0-9-]+$ ]] || fail "Bad package name '${name}'."
+            [[ "${path}" == "packages/${name#@singleton-sd/}" ]] || fail "${name}: path '${path}' is not its package dir."
+            [[ "${version}" =~ ${anysemver} && ( "${next}" =~ ${semver} || "${next_ok}" == 1 ) ]] || fail "${name}: bad versions '${version}' -> '${next}'."
+            [[ "${tag}" == "${name}@${next}" ]] || fail "${name}: tag '${tag}' is not ${name}@${next}."
+            head_pkg="$(git show "${PREPARED_SHA}:${path}/package.json")" || fail "${name}: no package.json at ${path}."
+            [[ "$(jq -r .name <<<"${head_pkg}")" == "${name}" ]] || fail "${name}: ${path}/package.json has another name."
+            [[ "$(jq -r '.private // false' <<<"${head_pkg}")" == false ]] || fail "${name} is private."
+            tgz="$(printf '%s' "${name#@}" | tr / -)-${next}.tgz"
+            want+=("tarballs/${tgz}")
+            if [[ "${KIND}" == release ]]; then
+              [[ "${increment}" =~ ^(major|minor|patch)$ ]] || fail "${name}: bad increment '${increment}'."
+              base="${version%%[-+]*}"
+              if [[ "${next}" == "${base}" ]]; then
+                [[ "${version}" == "${base}-"* ]] || fail "${name}: ${next} is not above ${version}."
+              else
+                [[ "$(printf '%s\n%s\n' "${base}" "${next}" | sort -V | tail -n1)" == "${next}" ]] \
+                  || fail "${name}: ${next} is not above ${version}."
+              fi
+              git rev-parse -q --verify "refs/tags/${tag}" >/dev/null && fail "Tag ${tag} already exists."
+              if [[ "${prev}" != null ]]; then
+                [[ "${prev}" == "${name}@"* && "${prev#"${name}@"}" =~ ${anysemver} ]] || fail "${name}: bad previousTag '${prev}'."
+                git merge-base --is-ancestor "${prev}" "${PREPARED_SHA}" || fail "${name}: ${prev} is not reachable from main."
+              fi
+              prepared="${files}/${path}/package.json"
+              want+=("${path}/package.json")
+              [[ -f "${prepared}" ]] || fail "${name}: prepared package.json is missing."
+              [[ "$(jq -r .version "${prepared}")" == "${next}" ]] || fail "${name}: prepared version is not ${next}."
+              version_line='^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"[^"]*"[[:space:]]*,?[[:space:]]*$'
+              [[ "$(grep -cE "${version_line}" "${prepared}")" == 1 && "$(grep -cE "${version_line}" <<<"${head_pkg}")" == 1 ]] \
+                || fail "${name}: package.json must have exactly one version line."
+              cmp -s <(grep -vE "${version_line}" "${prepared}") <(grep -vE "${version_line}" <<<"${head_pkg}") \
+                || fail "${name}: prepared package.json changes more than the version line."
+            else
+              [[ "${version}" == "${next}" && "${increment}" == patch && "${prev}" == null ]] \
+                || fail "${name}: a reconcile entry must keep its version."
+              [[ "$(git rev-parse -q --verify "refs/tags/${tag}^{commit}")" == "${PREPARED_SHA}" ]] \
+                || fail "${name}: tag ${tag} does not point at ${PREPARED_SHA}."
+              [[ "$(jq -r .version <<<"${head_pkg}")" == "${next}" ]] || fail "${name}: package.json is not ${next}."
+            fi
+            after["${name}"]="${next}"
+            # Tarball: its package.json is this package at this version, with
+            # workspace:* rewritten to exact versions.
+            tar_pkg="$(tar -xOzf "${files}/tarballs/${tgz}" package/package.json)" || fail "${name}: cannot read ${tgz}."
+            [[ "$(jq -r .name <<<"${tar_pkg}")" == "${name}" && "$(jq -r .version <<<"${tar_pkg}")" == "${next}" ]] \
+              || fail "${name}: ${tgz} is not ${name}@${next}."
+            grep -q 'workspace:' <<<"${tar_pkg}" && fail "${name}: ${tgz} still has workspace: ranges."
+            # Apart from the rewritten workspace ranges and the publish-time
+            # scripts pnpm pack drops, the tarball manifest is the package.json
+            # this release leaves on main.
+            if [[ "${KIND}" == release ]]; then src_pkg="$(cat "${files}/${path}/package.json")"; else src_pkg="${head_pkg}"; fi
+            norm='def ws: with_entries(if (.key | startswith("@singleton-sd/post-kit-")) then .value = "WS" else . end);
+              (if .dependencies then .dependencies |= ws else . end)
+              | (if .peerDependencies then .peerDependencies |= ws else . end)
+              | (if .optionalDependencies then .optionalDependencies |= ws else . end)
+              | (if .devDependencies then .devDependencies |= ws else . end)
+              | (if .scripts then .scripts |= del(.prepublishOnly, .prepublish, .prepack, .postpack) else . end)'
+            cmp -s <(jq -S "${norm}" <<<"${tar_pkg}") <(jq -S "${norm}" <<<"${src_pkg}") \
+              || fail "${name}: ${tgz} package.json differs from ${path}/package.json beyond workspace ranges."
+            echo "${name}@${next} ok"
+          done < <(jq -r '.releases[] | [.name, .path, .version, .next, .increment, .tag, (.previousTag // "null")] | @tsv' "${plan}")
+
+          # Workspace dependencies inside each tarball point at the versions
+          # this release leaves on main.
+          for tgz in "${files}"/tarballs/*.tgz; do
+            while IFS=$'\t' read -r dep range; do
+              expect="${after[${dep}]:-}"
+              if [[ -z "${expect}" ]]; then
+                expect="$(git show "${PREPARED_SHA}:packages/${dep#@singleton-sd/}/package.json" | jq -r .version)" \
+                  || fail "$(basename "${tgz}"): unknown workspace dependency ${dep}."
+              fi
+              [[ "${range}" == "${expect}" ]] || fail "$(basename "${tgz}"): ${dep} is '${range}', expected ${expect}."
+            done < <(tar -xOzf "${tgz}" package/package.json | jq -r '
+              [.dependencies, .peerDependencies, .optionalDependencies] | map(. // {}) | add
+              | to_entries[] | select(.key | startswith("@singleton-sd/post-kit-")) | "\(.key)\t\(.value)"')
+          done
+
+          listing="$(cd "${files}" && find . -type f -printf '%P\n' | LC_ALL=C sort)"
+          wanted="$(printf '%s\n' "${want[@]}" | LC_ALL=C sort)"
+          [[ "$(cd "${files}" && find . -mindepth 1 ! -type f ! -type d | wc -l)" == 0 ]] || fail "Artifact has links or special files."
+          [[ "${listing}" == "${wanted}" ]] || fail "Unexpected artifact contents: ${listing//$'\n'/, }"
+
+          if [[ "${KIND}" == release ]]; then
+            # CHANGELOG.md: exactly the section updateChangelog writes, on top
+            # of the old file without its title.
+            date="$(jq -r .date "${plan}")"
+            [[ "${date}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || fail "Bad plan date '${date}'."
+            expected="$(mktemp)"
+            {
+              printf '# Changelog\n\n## %s\n\n' "${date}"
+              jq -r '.releases[] | "- **\(.name)** `\(.version)` → `\(.next)` (\(.increment))"' "${plan}"
+              if git cat-file -e "${PREPARED_SHA}:CHANGELOG.md" 2>/dev/null; then
+                git show "${PREPARED_SHA}:CHANGELOG.md" | perl -0pe 's/\A# Changelog\r?\n(?:\r?\n)?//'
+              fi
+            } > "${expected}"
+            cmp -s "${expected}" "${files}/CHANGELOG.md" || fail "CHANGELOG.md is not the expected release section plus the old file."
+          else
+            [[ "$(jq -r .date "${plan}")" == null ]] || fail "A reconcile plan has no date."
+          fi
+
+      - name: Commit and tag the prepared release
+        if: needs.prepare.outputs.kind == 'release'
+        run: |
+          set -euo pipefail
+          files="${RUNNER_TEMP}/release-files"
+          plan="${files}/plan.json"
+          git config --local user.name "singleton-release[bot]"
+          git config --local user.email "356768209+singleton-release[bot]@users.noreply.github.com"
+          git config --local core.hooksPath /dev/null
+          cp "${files}/CHANGELOG.md" CHANGELOG.md
+          git add CHANGELOG.md
+          while IFS= read -r path; do
+            cp "${files}/${path}/package.json" "${path}/package.json"
+            git add "${path}/package.json"
+          done < <(jq -r '.releases[].path' "${plan}")
+          msg="$(mktemp)"
+          {
+            printf 'chore(release): Release package versions [skip ci]\n\n'
+            jq -r '.releases[] | "- \(.tag)"' "${plan}"
+          } > "${msg}"
+          git commit --quiet --no-verify -F "${msg}"
+          while IFS= read -r tag; do
+            git tag -a "${tag}" -m "${tag}"
+          done < <(jq -r '.releases[].tag' "${plan}")
+          git show --stat --oneline HEAD
+
+      - name: Mint singleton-release App token (Key Vault over OIDC)
         id: app-token
-        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        # Org-owned shared action on the moving v1 tag, like every .github@v1 caller.
+        uses: singleton-sd/.github/actions/release-app-token@v1 # zizmor: ignore[unpinned-uses]
         with:
           app-id: ${{ vars.RELEASE_APP_ID }}
+          azure-client-id: ${{ vars.AZURE_RELEASE_CLIENT_ID }}
+          azure-tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          azure-subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          key-vault-name: ${{ vars.AZURE_RELEASE_KEY_VAULT_NAME }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
-          owner: singleton-sd
-          repositories: post-kit
-          permission-contents: write
+          repositories: ${{ github.event.repository.name }}
 
-      - name: Configure git identity
+      # Same order as applyCiRelease: commit and tags first, so a later retry
+      # cannot bind an already-published version to a newer HEAD. A run that
+      # stops after the push is finished by a workflow_dispatch run (reconcile).
+      - name: Push release commit and tags
+        if: needs.prepare.outputs.kind == 'release'
         env:
-          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
-          RELEASE_APP_ID: ${{ vars.RELEASE_APP_ID }}
+          APP_TOKEN: ${{ steps.app-token.outputs.token }}
+          PREPARED_SHA: ${{ needs.prepare.outputs.sha }}
         run: |
           set -euo pipefail
-          git config user.name "${APP_SLUG}[bot]"
-          git config user.email "${RELEASE_APP_ID}+${APP_SLUG}[bot]@users.noreply.github.com"
+          fail() { echo "::error::$*" >&2; exit 1; }
+          auth="$(printf 'x-access-token:%s' "${APP_TOKEN}" | base64 -w0)"
+          echo "::add-mask::${auth}"
+          header="http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth}"
+          tip="$(git -c "${header}" ls-remote origin refs/heads/main | cut -f1)"
+          [[ "${tip}" == "${PREPARED_SHA}" ]] || fail "main moved to ${tip}; the newer run releases it."
+          refspecs=()
+          while IFS= read -r tag; do
+            refspecs+=("refs/tags/${tag}:refs/tags/${tag}")
+          done < <(jq -r '.releases[].tag' "${RUNNER_TEMP}/release-files/plan.json")
+          git -c "${header}" push --atomic --no-verify origin HEAD:main "${refspecs[@]}"
+          echo "Release commit and tags pushed."
 
-      - name: Release changed packages
-        id: release
-        env:
-          RELEASE_APP_TOKEN: ${{ steps.app-token.outputs.token }}
+      - name: Publish the prepared tarballs to npm (OIDC)
         run: |
           set -euo pipefail
+          fail() { echo "::error::$*" >&2; exit 1; }
+          files="${RUNNER_TEMP}/release-files"
+          plan="${files}/plan.json"
+          cd "$(mktemp -d)"
+          published=0; skipped=0
+          while IFS= read -r name; do
+            next="$(jq -r --arg n "${name}" '.releases[] | select(.name == $n) | .next' "${plan}")"
+            tgz="${files}/tarballs/$(printf '%s' "${name#@}" | tr / -)-${next}.tgz"
+            url="https://registry.npmjs.org/$(jq -rn --arg n "${name}" '$n | @uri')/${next}"
+            code="$(curl -sS --connect-timeout 10 --max-time 30 -o /dev/null -w '%{http_code}' "${url}")" \
+              || fail "npm registry probe failed for ${name}@${next}."
+            case "${code}" in
+              200) echo "Skipping ${name}@${next} — already on npmjs."; skipped=$((skipped + 1)) ;;
+              404)
+                echo "Publishing ${name}@${next} to npmjs (OIDC / Trusted Publishing)…"
+                npm publish "${tgz}" --ignore-scripts --access public
+                published=$((published + 1))
+                ;;
+              *) fail "Unexpected npm registry status ${code} for ${name}@${next}." ;;
+            esac
+          done < <(jq -r '.publishOrder[]' "${plan}")
+          echo "npm publish completed (published: ${published}, skipped: ${skipped})."
 
-          git fetch origin main --tags
-          git checkout -B main origin/main
-
-          tmp=$(mktemp)
-          set +e
-          pnpm release:ci 2>&1 | tee "$tmp"
-          status=${PIPESTATUS[0]}
-          set -e
-          if [ "$status" -ne 0 ]; then
-            exit "$status"
-          fi
-          if grep -q 'Nothing to release' "$tmp"; then
-            echo "released=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if grep -q 'Release commit and tags pushed' "$tmp"; then
-            echo "released=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          echo "::error::Unexpected release:ci output (no release push and not empty)."
-          exit 1
+      - name: Create GitHub Releases
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          plan="${RUNNER_TEMP}/release-files/plan.json"
+          jq -c '.releases[]' "${plan}" | while IFS= read -r r; do
+            name="$(jq -r .name <<<"${r}")"; next="$(jq -r .next <<<"${r}")"
+            version="$(jq -r .version <<<"${r}")"; increment="$(jq -r .increment <<<"${r}")"
+            tag="$(jq -r .tag <<<"${r}")"; prev="$(jq -r '.previousTag // ""' <<<"${r}")"
+            if out="$(gh release view "${tag}" --json tagName 2>&1)"; then
+              echo "GitHub Release already exists for ${tag}; skipping."
+              continue
+            elif ! grep -qi 'not found' <<<"${out}"; then
+              echo "::error::gh release view ${tag} failed: ${out}" >&2
+              exit 1
+            fi
+            if [[ "${version}" == "${next}" ]]; then
+              bump="## ${name} \`${next}\`"
+            else
+              bump="## ${name} \`${version}\` → \`${next}\` (${increment})"
+            fi
+            # shellcheck disable=SC2016 # backticks are Markdown, not command substitution
+            notes="$(printf '%s\n\n%s\n\n%s\n\n%s' "${bump}" \
+              "📦 [\`${name}@${next}\`](https://www.npmjs.com/package/${name}/v/${next})" \
+              "Install: \`pnpm add ${name}@${next}\`" \
+              'GitHub Releases include generated commit notes. The matching `CHANGELOG.md` bump lands on `main` in the same release commit.')"
+            args=(release create "${tag}" --verify-tag --generate-notes --title "${name}@${next}" --notes "${notes}")
+            [[ -n "${prev}" ]] && args+=(--notes-start-tag "${prev}")
+            gh "${args[@]}"
+            echo "Created GitHub Release for ${tag}."
+          done
