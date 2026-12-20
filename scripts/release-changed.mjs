@@ -14,19 +14,29 @@
  * `workspace:*`.
  *
  * Usage:
- *   node scripts/release-changed.mjs           # dry-run
- *   node scripts/release-changed.mjs --ci      # bump, commit, push, publish, GitHub Releases
+ *   node scripts/release-changed.mjs                 # dry-run
+ *   node scripts/release-changed.mjs --prepare DIR   # CI prepare job: bump + plan, no git writes
+ *   node scripts/release-changed.mjs --ci            # local/manual: bump, commit, push, publish
+ *
+ * CI (.github/workflows/release.yml, .github#110) uses --prepare only: the
+ * untrusted prepare job bumps package.json files and CHANGELOG.md and writes
+ * DIR/plan.json. The publish job runs no repo code: it checks the plan with
+ * bash and jq, commits, tags and pushes as the singleton-release App, then
+ * publishes the packed tarballs and creates the GitHub Releases in the same
+ * order and format as applyCiRelease below. Keep the two in step.
  */
 import { execFileSync, execSync } from 'node:child_process';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import semver from 'semver';
 import { createGitHubReleases } from './github-releases.mjs';
-import { publishNpmReleases } from './publish-npm.mjs';
+import { publishNpmReleases, sortReleasesForPublish } from './publish-npm.mjs';
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const CI = process.argv.includes('--ci');
+const PREPARE_AT = process.argv.indexOf('--prepare');
+const PREPARE_DIR = PREPARE_AT === -1 ? null : process.argv[PREPARE_AT + 1];
 const PACKAGE_PREFIX = '@singleton-sd/post-kit-';
 export const RELEASE_SUBJECT = 'chore(release): Release package versions [skip ci]';
 export const COMMIT_AND_TAGS_PUSHED_MESSAGE = 'Release commit and tags pushed.';
@@ -606,6 +616,94 @@ export async function reconcileTaggedHead(packages, git, deps = {}) {
   return atHead;
 }
 
+/**
+ * @typedef {{
+ *   kind: 'none' | 'release' | 'reconcile',
+ *   sha: string,
+ *   date: string | null,
+ *   releases: Omit<ReleasePlan, 'messages'>[],
+ *   publishOrder: string[],
+ * }} PreparedPlan
+ */
+
+/**
+ * CI prepare step. Plans like main(), writes the bumps and CHANGELOG.md into
+ * the working tree (no commit, tag, push, publish or GitHub Release) and
+ * writes `plan.json` plus copies of the changed files to `outDir`. With no
+ * bump, the last tags that point at HEAD become a `reconcile` plan so the
+ * publish job can finish a release whose npm publish or GitHub Release never
+ * ran. Paths in the plan are relative to the repo root.
+ *
+ * @param {string} outDir
+ * @param {{
+ *   packages: { name: string, path: string, version: string }[],
+ *   git: GitLookup,
+ *   headSha: string,
+ *   root?: string,
+ *   run?: (file: string, args: string[]) => string,
+ *   bumpPackageVersion?: (release: { path: string, next: string }) => void,
+ *   updateChangelog?: (releases: ReleasePlan[], changelogPath?: string, today?: () => string) => void,
+ *   today?: () => string,
+ * }} deps
+ * @returns {PreparedPlan}
+ */
+export function prepareRelease(outDir, deps) {
+  const root = deps.root ?? ROOT;
+  const runFn = deps.run ?? run;
+  const bump = deps.bumpPackageVersion ?? bumpPackageVersion;
+  const changelog = deps.updateChangelog ?? updateChangelog;
+  const date = (deps.today ?? (() => new Date().toISOString().slice(0, 10)))();
+
+  /** @type {ReleasePlan[]} */
+  const planned = [];
+  for (const pkg of deps.packages) {
+    const release = planPackageRelease(pkg, deps.git);
+    if (release) planned.push(release);
+  }
+
+  /** @type {'none' | 'release' | 'reconcile'} */
+  let kind = 'none';
+  let releases = planned;
+  if (planned.length > 0) {
+    kind = 'release';
+    for (const release of planned) bump(release);
+    changelog(planned, join(root, 'CHANGELOG.md'), () => date);
+  } else {
+    releases = releaseSpecsForTagsAtHead(deps.packages, deps.git, deps.headSha, runFn);
+    if (releases.length > 0) kind = 'reconcile';
+  }
+
+  mkdirSync(outDir, { recursive: true });
+  const rel = (/** @type {string} */ p) => relative(root, p).replace(/\\/g, '/');
+  if (kind === 'release') {
+    writeFileSync(join(outDir, 'CHANGELOG.md'), readFileSync(join(root, 'CHANGELOG.md')));
+    for (const release of releases) {
+      const target = join(outDir, rel(release.path));
+      mkdirSync(target, { recursive: true });
+      writeFileSync(join(target, 'package.json'), readFileSync(join(release.path, 'package.json')));
+    }
+  }
+
+  /** @type {PreparedPlan} */
+  const plan = {
+    kind,
+    sha: deps.headSha,
+    date: kind === 'release' ? date : null,
+    releases: releases.map((r) => ({
+      name: r.name,
+      path: rel(r.path),
+      version: r.version,
+      next: r.next,
+      increment: r.increment,
+      tag: r.tag,
+      previousTag: r.previousTag,
+    })),
+    publishOrder: sortReleasesForPublish(releases).map((r) => r.name),
+  };
+  writeFileSync(join(outDir, 'plan.json'), `${JSON.stringify(plan, null, 2)}\n`);
+  return plan;
+}
+
 function defaultGitLookup() {
   return {
     getLastTag,
@@ -628,6 +726,20 @@ function isExecutedDirectly() {
 }
 
 async function main() {
+  if (PREPARE_DIR !== null) {
+    if (!PREPARE_DIR) throw new Error('--prepare needs an output directory.');
+    const plan = prepareRelease(resolve(PREPARE_DIR), {
+      packages: listWorkspacePackages(),
+      git: defaultGitLookup(),
+      headSha: run('git', ['rev-parse', 'HEAD']),
+    });
+    console.log(`Prepared ${plan.kind} plan at ${plan.sha}:`);
+    for (const r of plan.releases) {
+      console.log(`  ${r.name}: ${r.version} → ${r.next} [${r.tag}]`);
+    }
+    return;
+  }
+
   if (CI) {
     syncToOriginMain();
   }
