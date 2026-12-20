@@ -171,9 +171,10 @@ jobs:
           plan="${files}/plan.json"
           # semver.inc for major/minor/patch, as release-changed.mjs uses it.
           inc() {
-            local v="$1" kind="$2" pre="" ma mi pa
+            local v="${1#v}" kind="$2" pre="" ma mi pa
+            v="${v%%+*}"
             [[ "${v}" == *-* ]] && pre=1
-            IFS=. read -r ma mi pa <<<"${v%%[-+]*}"
+            IFS=. read -r ma mi pa <<<"${v%%-*}"
             case "${kind}" in
               major) if [[ -n "${pre}" && "${mi}" == 0 && "${pa}" == 0 ]]; then echo "${ma}.0.0"; else echo "$((ma + 1)).0.0"; fi ;;
               minor) if [[ -n "${pre}" && "${pa}" == 0 ]]; then echo "${ma}.${mi}.0"; else echo "${ma}.$((mi + 1)).0"; fi ;;
@@ -182,10 +183,21 @@ jobs:
           }
           # Highest of two versions (semver.rcompare for X.Y.Z; a prerelease
           # sorts below its release).
+          # Prints the winning argument as given. Two different prereleases
+          # of one X.Y.Z are not compared here (none exist): fail instead.
           maxver() {
-            if [[ "$1" == "$2" ]]; then echo "$1"; return; fi
-            local a="${1%%[-+]*}" b="${2%%[-+]*}"
-            if [[ "${a}" == "${b}" ]]; then [[ "$1" == *-* ]] && echo "$2" || echo "$1"; return; fi
+            local x="${1#v}" y="${2#v}"
+            x="${x%%+*}"; y="${y%%+*}"
+            if [[ "${x}" == "${y}" ]]; then echo "$1"; return; fi
+            local a="${x%%-*}" b="${y%%-*}"
+            if [[ "${a}" == "${b}" ]]; then
+              if [[ "${x}" == *-* && "${y}" == *-* ]]; then
+                echo "::error::Cannot order prereleases $1 and $2 in bash; release this package by hand." >&2
+                return 1
+              fi
+              [[ "${x}" == *-* ]] && echo "$2" || echo "$1"
+              return
+            fi
             printf '%s\n%s\n' "${a}" "${b}" | sort -V | tail -n1 | { read -r top; [[ "${top}" == "${a}" ]] && echo "$1" || echo "$2"; }
           }
           core='(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
@@ -224,7 +236,7 @@ jobs:
             [[ "${KIND}" == reconcile && "${next}" =~ ${anysemver} ]] && next_ok=1 || next_ok=0
             [[ "${name}" =~ ^@singleton-sd/post-kit-[a-z0-9-]+$ ]] || fail "Bad package name '${name}'."
             [[ "${path}" == "packages/${name#@singleton-sd/}" ]] || fail "${name}: path '${path}' is not its package dir."
-            [[ "${version}" =~ ${anysemver} && ( "${next}" =~ ${semver} || "${next_ok}" == 1 ) ]] || fail "${name}: bad versions '${version}' -> '${next}'."
+            [[ "${version#v}" =~ ${anysemver} && ( "${next}" =~ ${semver} || "${next_ok}" == 1 ) ]] || fail "${name}: bad versions '${version}' -> '${next}'."
             [[ "${tag}" == "${name}@${next}" ]] || fail "${name}: tag '${tag}' is not ${name}@${next}."
             head_pkg="$(git show "${PREPARED_SHA}:${path}/package.json")" || fail "${name}: no package.json at ${path}."
             [[ "$(jq -r .name <<<"${head_pkg}")" == "${name}" ]] || fail "${name}: ${path}/package.json has another name."
@@ -237,15 +249,20 @@ jobs:
               # reachable from the prepared commit, base = max(package.json,
               # that tag), next = base bumped, skipping tags that exist.
               last=""
+              # Same as getLastTag: the first reachable tag in version order.
               while IFS= read -r t; do
-                [[ "${t#"${name}@"}" =~ ${anysemver} ]] || continue
                 if git merge-base --is-ancestor "${t}" "${PREPARED_SHA}" 2>/dev/null; then last="${t}"; break; fi
               done < <(git tag -l "${name}@*" --sort=-v:refname)
               [[ "${prev}" == "${last:-null}" ]] || fail "${name}: previousTag '${prev}' is not the last reachable tag '${last:-none}'."
               pkg_version="$(jq -r .version <<<"${head_pkg}")"
               [[ "${pkg_version}" =~ ${anysemver} ]] || pkg_version=0.0.0
               base="${pkg_version}"
-              [[ -n "${last}" ]] && base="$(maxver "${pkg_version}" "${last#"${name}@"}")"
+              # versionFromTag: the tag's version if semver.valid (a leading v
+              # is allowed), otherwise ignored.
+              tag_version="${last#"${name}@"}"
+              if [[ -n "${last}" && "${tag_version#v}" =~ ${anysemver} ]]; then
+                base="$(maxver "${pkg_version}" "${tag_version}")" || fail "${name}: cannot compute the base version."
+              fi
               [[ "${version}" == "${base}" ]] || fail "${name}: plan base ${version} is not ${base} (package.json ${pkg_version}, ${last:-no tag})."
               want_next="$(inc "${base}" "${increment}")"
               for _ in $(seq 50); do
