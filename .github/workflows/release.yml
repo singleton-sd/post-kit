@@ -176,7 +176,7 @@ jobs:
           [[ "${PREPARED_SHA}" =~ ^[0-9a-f]{40}$ ]] || fail "Prepared sha is not a commit id."
           head="$(git rev-parse HEAD)"
           [[ "${head}" == "${PREPARED_SHA}" ]] \
-            || fail "main is ${head}, not the prepared ${PREPARED_SHA}. If an earlier attempt of this run already pushed the release commit, start Release with workflow_dispatch to finish npm publish and GitHub Releases (reconcile). Otherwise the newer run releases it."
+            || fail "main is ${head}, not the prepared ${PREPARED_SHA}. If an earlier attempt of this run already pushed the release commit, use 'Re-run all jobs' or start Release with workflow_dispatch: prepare then plans a reconcile that finishes npm publish and GitHub Releases. 'Re-run failed jobs' reuses this stale artifact. Otherwise the newer run releases it."
           jq -e --arg kind "${KIND}" --arg sha "${PREPARED_SHA}" '
             (keys == ["date","kind","publishOrder","releases","sha"])
             and .kind == $kind and .sha == $sha
@@ -246,7 +246,7 @@ jobs:
               | (if .peerDependencies then .peerDependencies |= ws else . end)
               | (if .optionalDependencies then .optionalDependencies |= ws else . end)
               | (if .devDependencies then .devDependencies |= ws else . end)
-              | (if .scripts then .scripts |= del(.prepublishOnly, .prepublish, .prepack, .postpack) else . end)'
+              | (if .scripts then .scripts |= del(.prepublishOnly, .prepublish, .prepack, .prepare, .postpack, .publish, .postpublish) else . end)'
             cmp -s <(jq -S "${norm}" <<<"${tar_pkg}") <(jq -S "${norm}" <<<"${src_pkg}") \
               || fail "${name}: ${tgz} package.json differs from ${path}/package.json beyond workspace ranges."
             echo "${name}@${next} ok"
@@ -331,7 +331,8 @@ jobs:
 
       # Same order as applyCiRelease: commit and tags first, so a later retry
       # cannot bind an already-published version to a newer HEAD. A run that
-      # stops after the push is finished by a workflow_dispatch run (reconcile).
+      # stops after the push is finished by 'Re-run all jobs' or a
+      # workflow_dispatch run (prepare plans a reconcile), not 'Re-run failed jobs'.
       - name: Push release commit and tags
         if: needs.prepare.outputs.kind == 'release'
         env:

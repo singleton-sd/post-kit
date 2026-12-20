@@ -98,7 +98,10 @@ After planning bumps, CI (prepare, then publish):
    in the format of `scripts/github-releases.mjs`, skipping existing ones.
 
 Commit and tags are pushed **before** publish so a later retry cannot bind an
-already-published version to a newer HEAD. A retry with no new bump republishes
+already-published version to a newer HEAD. If publish stops after the push,
+use **Re-run all jobs** (or `workflow_dispatch`), not **Re-run failed jobs**:
+prepare must re-plan on the release commit to produce a `reconcile` plan. A
+retry with no new bump republishes
 any **tag-at-HEAD** still missing on npm and creates missing GitHub Releases
 (annotated tags are peeled to the commit they point at).
 
