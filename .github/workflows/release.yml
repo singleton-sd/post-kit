@@ -169,6 +169,25 @@ jobs:
           fail() { echo "::error::$*" >&2; exit 1; }
           files="${RUNNER_TEMP}/release-files"
           plan="${files}/plan.json"
+          # semver.inc for major/minor/patch, as release-changed.mjs uses it.
+          inc() {
+            local v="$1" kind="$2" pre="" ma mi pa
+            [[ "${v}" == *-* ]] && pre=1
+            IFS=. read -r ma mi pa <<<"${v%%[-+]*}"
+            case "${kind}" in
+              major) if [[ -n "${pre}" && "${mi}" == 0 && "${pa}" == 0 ]]; then echo "${ma}.0.0"; else echo "$((ma + 1)).0.0"; fi ;;
+              minor) if [[ -n "${pre}" && "${pa}" == 0 ]]; then echo "${ma}.${mi}.0"; else echo "${ma}.$((mi + 1)).0"; fi ;;
+              patch) if [[ -n "${pre}" ]]; then echo "${ma}.${mi}.${pa}"; else echo "${ma}.${mi}.$((pa + 1))"; fi ;;
+            esac
+          }
+          # Highest of two versions (semver.rcompare for X.Y.Z; a prerelease
+          # sorts below its release).
+          maxver() {
+            if [[ "$1" == "$2" ]]; then echo "$1"; return; fi
+            local a="${1%%[-+]*}" b="${2%%[-+]*}"
+            if [[ "${a}" == "${b}" ]]; then [[ "$1" == *-* ]] && echo "$2" || echo "$1"; return; fi
+            printf '%s\n%s\n' "${a}" "${b}" | sort -V | tail -n1 | { read -r top; [[ "${top}" == "${a}" ]] && echo "$1" || echo "$2"; }
+          }
           core='(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
           semver="^${core}\$"
           # Bases and earlier tags may be prereleases (semver.valid), as in
@@ -187,6 +206,16 @@ jobs:
             and ((.releases | map(.name) | sort) == (.publishOrder | sort))
             and ((.releases | map(.name) | unique | length) == (.releases | length))
           ' "${plan}" >/dev/null || fail "plan.json does not have the expected shape."
+          # Publish order is publish-npm.mjs PUBLISH_ORDER (dependencies
+          # first), then any other package by name.
+          jq -e '
+            ["@singleton-sd/post-kit-types", "@singleton-sd/post-kit-email",
+             "@singleton-sd/post-kit-compiler", "@singleton-sd/post-kit-client",
+             "@singleton-sd/post-kit-publisher", "@singleton-sd/post-kit-editor"] as $order
+            | (.releases | map(.name)) as $names
+            | .publishOrder == ([$order[] | select(. as $n | $names | index($n))]
+                + ([$names[] | select(. as $n | $order | index($n) | not)] | sort))
+          ' "${plan}" >/dev/null || fail "publishOrder is not the fixed PUBLISH_ORDER sort."
 
           want=(plan.json)
           [[ "${KIND}" == release ]] && want+=(CHANGELOG.md)
@@ -204,18 +233,27 @@ jobs:
             want+=("tarballs/${tgz}")
             if [[ "${KIND}" == release ]]; then
               [[ "${increment}" =~ ^(major|minor|patch)$ ]] || fail "${name}: bad increment '${increment}'."
-              base="${version%%[-+]*}"
-              if [[ "${next}" == "${base}" ]]; then
-                [[ "${version}" == "${base}-"* ]] || fail "${name}: ${next} is not above ${version}."
-              else
-                [[ "$(printf '%s\n%s\n' "${base}" "${next}" | sort -V | tail -n1)" == "${next}" ]] \
-                  || fail "${name}: ${next} is not above ${version}."
-              fi
+              # Recompute what release-changed.mjs plans from main: last tag
+              # reachable from the prepared commit, base = max(package.json,
+              # that tag), next = base bumped, skipping tags that exist.
+              last=""
+              while IFS= read -r t; do
+                [[ "${t#"${name}@"}" =~ ${anysemver} ]] || continue
+                if git merge-base --is-ancestor "${t}" "${PREPARED_SHA}" 2>/dev/null; then last="${t}"; break; fi
+              done < <(git tag -l "${name}@*" --sort=-v:refname)
+              [[ "${prev}" == "${last:-null}" ]] || fail "${name}: previousTag '${prev}' is not the last reachable tag '${last:-none}'."
+              pkg_version="$(jq -r .version <<<"${head_pkg}")"
+              [[ "${pkg_version}" =~ ${anysemver} ]] || pkg_version=0.0.0
+              base="${pkg_version}"
+              [[ -n "${last}" ]] && base="$(maxver "${pkg_version}" "${last#"${name}@"}")"
+              [[ "${version}" == "${base}" ]] || fail "${name}: plan base ${version} is not ${base} (package.json ${pkg_version}, ${last:-no tag})."
+              want_next="$(inc "${base}" "${increment}")"
+              for _ in $(seq 50); do
+                git rev-parse -q --verify "refs/tags/${name}@${want_next}" >/dev/null || break
+                want_next="$(inc "${want_next}" "${increment}")"
+              done
+              [[ "${next}" == "${want_next}" ]] || fail "${name}: next ${next} is not the ${increment} bump ${want_next} of ${base}."
               git rev-parse -q --verify "refs/tags/${tag}" >/dev/null && fail "Tag ${tag} already exists."
-              if [[ "${prev}" != null ]]; then
-                [[ "${prev}" == "${name}@"* && "${prev#"${name}@"}" =~ ${anysemver} ]] || fail "${name}: bad previousTag '${prev}'."
-                git merge-base --is-ancestor "${prev}" "${PREPARED_SHA}" || fail "${name}: ${prev} is not reachable from main."
-              fi
               prepared="${files}/${path}/package.json"
               want+=("${path}/package.json")
               [[ -f "${prepared}" ]] || fail "${name}: prepared package.json is missing."

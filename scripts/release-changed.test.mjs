@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+import { PUBLISH_ORDER } from './publish-npm.mjs';
 import {
   COMMIT_AND_TAGS_PUSHED_MESSAGE,
   RELEASE_SUBJECT,
@@ -606,6 +607,15 @@ test('release.yml splits an untrusted prepare job from a no-repo-code publish jo
   assert.match(publish, /--generate-notes/);
   assert.match(publish, /--notes-start-tag/);
   assert.match(publish, /\[\[ "\$\{head\}" == "\$\{PREPARED_SHA\}" \]\]/);
+
+  // publish recomputes the plan's base, previous tag and next version.
+  assert.match(publish, /is not the last reachable tag/);
+  assert.match(publish, /plan base \$\{version\} is not \$\{base\}/);
+  assert.match(publish, /is not the \$\{increment\} bump/);
+  // Its fixed publish order is publish-npm.mjs PUBLISH_ORDER.
+  const order = publish.match(/\[("@singleton-sd\/post-kit-[a-z-]+",?\s*)+\] as \$order/);
+  assert.ok(order, 'fixed publish order not found');
+  assert.deepEqual(order[0].match(/@singleton-sd\/post-kit-[a-z-]+/g), PUBLISH_ORDER);
 
   // applyCiRelease order: push, then npm publish, then GitHub Releases.
   const pushAt = publish.indexOf('Push release commit and tags');
