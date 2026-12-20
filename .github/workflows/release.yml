@@ -114,6 +114,8 @@ jobs:
           path: ${{ runner.temp }}/release-files/
           if-no-files-found: error
           retention-days: 1
+          # 'Re-run all jobs' uploads again under the same name.
+          overwrite: true
 
   publish:
     # Runs no repo code. Holds id-token: write for npm Trusted Publishing and the
@@ -233,7 +235,20 @@ jobs:
             after["${name}"]="${next}"
             # Tarball: its package.json is this package at this version, with
             # workspace:* rewritten to exact versions.
-            tar_pkg="$(tar -xOzf "${files}/tarballs/${tgz}" package/package.json)" || fail "${name}: cannot read ${tgz}."
+            # Only regular files and directories under package/, no duplicate,
+            # dot or empty path parts (npm unpacks with strip 1 and a later
+            # entry wins).
+            tgz_file="${files}/tarballs/${tgz}"
+            [[ -f "${tgz_file}" && ! -L "${tgz_file}" ]] || fail "${name}: ${tgz} is not a regular file."
+            entries="$(tar -tzf "${tgz_file}")" || fail "${name}: cannot list ${tgz}."
+            [[ -z "$(LC_ALL=C sort <<<"${entries}" | uniq -d)" ]] || fail "${name}: ${tgz} repeats a path."
+            while IFS= read -r entry; do
+              [[ "${entry}" == package/* && "${entry}" != *//* ]] || fail "${name}: ${tgz} has an entry outside package/: ${entry}"
+              [[ ! "${entry}" =~ (^|/)\.\.?(/|$) ]] || fail "${name}: ${tgz} has a dot path part: ${entry}"
+            done <<<"${entries}"
+            [[ -z "$(tar -tvzf "${tgz_file}" | cut -c1 | grep -v '^[-d]$' || true)" ]] \
+              || fail "${name}: ${tgz} has links or special files."
+            tar_pkg="$(tar -xOzf "${tgz_file}" package/package.json)" || fail "${name}: cannot read ${tgz}."
             [[ "$(jq -r .name <<<"${tar_pkg}")" == "${name}" && "$(jq -r .version <<<"${tar_pkg}")" == "${next}" ]] \
               || fail "${name}: ${tgz} is not ${name}@${next}."
             grep -q 'workspace:' <<<"${tar_pkg}" && fail "${name}: ${tgz} still has workspace: ranges."
