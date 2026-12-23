@@ -16,9 +16,7 @@ on:
       - 'pnpm-lock.yaml'
       - 'infra/appconfig-seed.json'
 
-permissions:
-  contents: read
-  id-token: write
+permissions: {}
 
 concurrency:
   group: validate-email-domain-branding
@@ -32,13 +30,16 @@ jobs:
     name: SPF / DKIM / DMARC / BIMI
     if: ${{ vars.AZURE_CLIENT_ID != '' && vars.AZURE_TENANT_ID != '' && vars.AZURE_SUBSCRIPTION_ID != '' }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           persist-credentials: false
 
       - name: Azure login (OIDC)
-        uses: azure/login@v2
+        uses: singleton-sd/.github/actions/azure-oidc-login@v1 # zizmor: ignore[unpinned-uses]
         with:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
@@ -97,12 +98,12 @@ jobs:
           } >> "$GITHUB_ENV"
           echo "configured=true" >> "$GITHUB_OUTPUT"
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
         if: steps.cfg.outputs.configured == 'true'
         with:
           version: 9.15.0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         if: steps.cfg.outputs.configured == 'true'
         with:
           node-version: 24
