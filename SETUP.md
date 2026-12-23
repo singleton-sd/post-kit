@@ -42,7 +42,7 @@ require approving reviews.
    `refs/tags/**`. Tag creation uses the same App token.
 
    **Process vs GitHub enforcement:** Product changes still land only via
-   human-merged PRs after `Lint / test / build` is green — agents never push
+   human-merged PRs after `Lint / test / build / verify` is green — agents never push
    to `main`, and humans must not merge red CI.
 
 ### Branch naming (agents + optional GitHub rules)
@@ -128,7 +128,7 @@ npx skills add singleton-sd/ai-plattform-skills \
 ## 4. Agent automations
 
 - [ ] Implementer: pick an agent-ready GitHub Issue → branch/worktree + open PR
-      (`Closes #N`) is the claim. Required CI is `Lint / test / build`.
+      (`Closes #N`) is the claim. Required CI is `Lint / test / build / verify`.
 - [ ] Review bots: inspect open PRs and leave findings on GitHub; agents do
       not review other agents' work. Agents address comments on their own PRs.
 - [ ] Human: follow the PR test plan, leave feedback, and merge only after CI

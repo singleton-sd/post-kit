@@ -5,48 +5,27 @@ on:
   push:
     branches: [main]
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  ci:
+  # Shared verify (singleton-sd/.github#143, #175): install, lint, format
+  # check, build and test with the root package.json scripts. The root
+  # `test` runs the worktree-path and PR-automation tests and every
+  # workspace package's tests. No root typecheck script.
+  verify:
     name: Lint / test / build
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 9.15.0
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: pnpm
-
-      - name: Install
-        run: pnpm install --frozen-lockfile
-
-      - name: Worktree path tests
-        run: pnpm test:worktree-paths
-
-      - name: PR automation tests
-        run: pnpm test:pr-automation
-
-      - name: Prettier check
-        run: pnpm format:check
-
-      - name: Lint
-        run: pnpm exec eslint .
-
-      - name: Test (workspace packages)
-        run: pnpm -r --if-present run test
-
-      - name: Build (workspace packages)
-        run: pnpm -r --if-present run build
+    uses: singleton-sd/.github/.github/workflows/app-verify.yml@v1 # zizmor: ignore[unpinned-uses]
+    permissions:
+      contents: read
+      packages: read
+    with:
+      working_directory: .
+      typecheck: false
+      lint_script: lint
+      format_script: format:check
+      build_script: build
+      test_script: test

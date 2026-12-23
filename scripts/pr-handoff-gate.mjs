@@ -12,7 +12,7 @@ const blockingConclusions = new Set([
 ]);
 const terminalConclusions = new Set(['NEUTRAL', 'SKIPPED', 'SUCCESS']);
 
-const REQUIRED_CI = 'Lint / test / build';
+const REQUIRED_CI = 'Lint / test / build / verify';
 
 export function expectedChecks() {
   return [REQUIRED_CI];

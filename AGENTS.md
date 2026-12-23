@@ -182,14 +182,14 @@ Connected review bots (CodeRabbit; also Cursor Bugbot / ChatGPT Codex
 Connector where enabled) review PRs on GitHub; humans may also comment.
 
 1. After pushing, watch required CI in-session (`gh pr checks --watch`).
-   Required check: `Lint / test / build`.
+   Required check: `Lint / test / build / verify`.
 2. There is **no** PR-hygiene or issue-label GitHub Actions workflow. Poll
    mergeability, CI, and review comments with `gh` (`gh pr view`, `gh pr
    checks`, GraphQL review threads).
 3. Conflicts: follow the conflict playbook. Failed CI: fix and push.
    Review comments: fetch issue + review comments and reply in-thread once
    resolved (or after the fix is pushed).
-4. A PR is ready for human merge when it is mergeable, `Lint / test / build`
+4. A PR is ready for human merge when it is mergeable, `Lint / test / build / verify`
    is green, and there are no unresolved review threads. Do not wait on a
    `ready-for-human` label — that pipeline is not used here.
 5. Bot or human feedback that requires code changes: fetch the PR tip and
@@ -210,7 +210,7 @@ of [`docs/pr-pipelines.md`](docs/pr-pipelines.md).
 
 ## Solo-repo merge (locked)
 
-Humans merge product PRs only after required CI (`Lint / test / build`) is
+Humans merge product PRs only after required CI (`Lint / test / build / verify`) is
 green. Do not require approving reviews (solo identity cannot self-approve).
 Connected review bots comment; agents never approve or merge.
 
@@ -337,7 +337,7 @@ GitHub Actions (see `docs/pr-pipelines.md` / `SETUP.md`):
 
 | Change set | CI | Preview | Production (`main`) |
 | --- | --- | --- | --- |
-| Any PR / push to `main` | `ci.yml` (`Lint / test / build`) | None in v1 | `release.yml` commit-back + OIDC publish of public packages |
+| Any PR / push to `main` | `ci.yml` (`Lint / test / build / verify`) | None in v1 | `release.yml` commit-back + OIDC publish of public packages |
 
 - Local checks: pre-commit runs Prettier + ESLint on staged files only via
   `lint-staged` (never bypass with `--no-verify` for format/lint). Full-repo

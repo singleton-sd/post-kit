@@ -24,7 +24,7 @@ org-wide. This repository has **no** ClickUp engineering integration.
 | Packages | Public npm `@singleton-sd/post-kit-*` |
 | Email | `@singleton-sd/post-kit-email` (Forward Email + development provider) |
 | Secrets | Azure Key Vault `ssd-postkit-kv-prod-ae` |
-| CI | GitHub Actions — single `CI` workflow (`Lint / test / build`) |
+| CI | GitHub Actions — single `CI` workflow (`Lint / test / build / verify`) |
 | Release | Tag-only: path-aware versions from git tags, npm Trusted Publishing, GitHub Releases |
 | Agents | GitHub Issues → worktree → PR (`Closes #N`); humans merge |
 
