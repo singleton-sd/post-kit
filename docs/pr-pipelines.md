@@ -104,7 +104,7 @@ pnpm validate:email-domain-branding  # live DNS/HTTPS branding check (optional l
 
 ## PR readiness (no label pipeline)
 
-A PR is ready for human merge when it is mergeable, `Lint / test / build` is
+A PR is ready for human merge when it is mergeable, `Lint / test / build / verify` is
 green, and there are no unresolved review threads. `gh pr view` and
 `gh pr checks` cover mergeability and CI only. Also paginate
 `PullRequest.reviewThreads` and require every `isResolved` to be true:

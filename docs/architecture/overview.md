@@ -123,7 +123,7 @@ group: `rg-postkit-prod-ae` (not legacy `rg-ssd-global`).
 | Secrets           | Key Vault `ssd-postkit-kv-prod-ae` | In `rg-postkit-prod-ae` on subscription `SSD Post Kit` |
 | Packages          | npmjs public `@singleton-sd/post-kit-*`  | Trusted Publishing (OIDC) from `release.yml` — see [`SETUP.md`](../../SETUP.md) §6 |
 
-CI is `Lint / test / build` on every PR. Live email-domain branding
+CI is `Lint / test / build / verify` on every PR. Live email-domain branding
 validation is a separate scheduled workflow (not required on PRs); see
 [`docs/email-forward-email.md`](../email-forward-email.md). There are no PR
 preview environments in v1. OIDC → Key Vault is the secrets path; GitHub

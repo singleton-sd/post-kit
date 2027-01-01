@@ -15,10 +15,12 @@ assert.deepEqual(parsePaginatedGhApiOutput('[[{"id":1}],[{"id":2}]]'), [{ id: 1 
 assert.deepEqual(parsePaginatedGhApiOutput('[{"id":1}]\n[{"id":2}]'), [{ id: 1 }, { id: 2 }]);
 assert.deepEqual(parsePaginatedGhApiOutput(''), []);
 
-assert.deepEqual(expectedChecks(['apps/api/src/index.ts']), ['Lint / test / build']);
-assert.deepEqual(expectedChecks(['package.json']), ['Lint / test / build']);
-assert.deepEqual(expectedChecks(['packages/post-kit-email/src/index.ts']), ['Lint / test / build']);
-assert.deepEqual(expectedChecks(['README.md']), ['Lint / test / build']);
+assert.deepEqual(expectedChecks(['apps/api/src/index.ts']), ['Lint / test / build / verify']);
+assert.deepEqual(expectedChecks(['package.json']), ['Lint / test / build / verify']);
+assert.deepEqual(expectedChecks(['packages/post-kit-email/src/index.ts']), [
+  'Lint / test / build / verify',
+]);
+assert.deepEqual(expectedChecks(['README.md']), ['Lint / test / build / verify']);
 assert.deepEqual(parsePaginatedGhApiOutput('[{"login":"github-actions[bot]"}]'), [
   { login: 'github-actions[bot]' },
 ]);
@@ -78,9 +80,9 @@ assert.equal(
   evaluateSnapshot(
     {
       ...base,
-      expected: ['Lint / test / build'],
+      expected: ['Lint / test / build / verify'],
       checks: [
-        { name: 'Lint / test / build', status: 'COMPLETED', conclusion: 'SUCCESS' },
+        { name: 'Lint / test / build / verify', status: 'COMPLETED', conclusion: 'SUCCESS' },
         { name: 'Build and deploy web ACA preview', status: 'COMPLETED', conclusion: 'FAILURE' },
       ],
     },
@@ -99,13 +101,13 @@ assert.equal(isRateLimitError('You have exceeded a secondary rate limit'), true)
 assert.equal(isRateLimitError('gh: pull request not found'), false);
 assert.equal(isRateLimitError(undefined), false);
 
-assert.match(blockerAction('checks pending: Lint / test / build'), /Wait/);
+assert.match(blockerAction('checks pending: Lint / test / build / verify'), /Wait/);
 assert.match(blockerAction('check failed: CI (FAILURE)'), /Open the failed checks/);
 const pr101Result = evaluateSnapshot(
   {
     ...base,
-    expected: ['Lint / test / build'],
-    checks: [{ name: 'Lint / test / build', status: 'IN_PROGRESS', conclusion: '' }],
+    expected: ['Lint / test / build / verify'],
+    checks: [{ name: 'Lint / test / build / verify', status: 'IN_PROGRESS', conclusion: '' }],
   },
   now,
   90_000,
