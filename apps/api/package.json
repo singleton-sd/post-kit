@@ -18,7 +18,7 @@
     "@modelcontextprotocol/sdk": "^1.30.0",
     "@singleton-sd/post-kit-email": "workspace:*",
     "@singleton-sd/post-kit-types": "workspace:^",
-    "handlebars": "^4.7.8",
+    "handlebars": "^4.7.10",
     "zod": "^3.25.76"
   },
   "devDependencies": {
